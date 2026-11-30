@@ -1,153 +1,164 @@
-"""Plots for a UD ply: Tsai-Wu / Max-stress envelopes with the load path,
-and safety factor vs ply angle."""
+"""Failure-envelope plots for a UD ply, in stresses normalised by the ply
+strengths: s1/X, s2/Y, t12/S with X = Xt or Xc and Y = Yt or Yc by sign.
+
+In these coordinates the Max-stress envelope is the square [-1, 1]^2 and the
+Tsai-Wu curve passes through (+-1, 0) and (0, +-1), so fibre, matrix and shear
+directions are equally readable whatever the material. A proportional load
+path is a straight line from the origin.
+
+Two panels: s1/X - s2/Y (sliced at the t12 of the Tsai-Wu failure point) and
+s2/Y - t12/S (sliced at its s1), so the Tsai-Wu failure point always lies on the
+drawn curve. Black and grey only.
+"""
 from __future__ import annotations
 
 import numpy as np
+from matplotlib.ticker import MultipleLocator
 
-from .failure import check_all, tsai_wu_coeffs
-from .ply import PlyState, analyse_ply, to_material, thermal_stress
-from .style import (AXIS, BAD, COLOR_A, COLOR_AUX, INK, INK_2, apply_style,
-                    save_figure, tidy_axes)
+from .failure import denormalise, normalise, tsai_wu_coeffs
+from .ply import PlyState
+from .style import (FILL, GREY, GRID_MAJOR, GRID_MINOR, INK, LIGHT, LS_B, apply_style,
+                    save_figure)
 
-C_TW, C_MS = COLOR_A, COLOR_AUX
-
-
-def _envelope_grid(F, xs, ys, fixed, plane):
-    X, Y = np.meshgrid(xs, ys)
-    Z0 = np.zeros_like(X) + fixed
-    if plane == "12":      # sigma1-sigma2 at fixed tau12
-        s = (X, Y, Z0)
-    else:                  # sigma2-tau12 at fixed sigma1
-        s = (Z0, X, Y)
-    val = (F.F1 * s[0] + F.F2 * s[1] + F.F11 * s[0] ** 2 + F.F22 * s[1] ** 2
-           + F.F66 * s[2] ** 2 + 2 * F.F12 * s[0] * s[1])
-    return X, Y, val
+PLANES = {
+    # key: (indices of the two plotted components, index of the sliced one)
+    "12": ((0, 1), 2),
+    "2t": ((1, 2), 0),
+}
 
 
-def _path_points(st: PlyState, results, idx):
-    th = st.s12_th
-    tot = st.s12_total
-    fails = [(r, r.s12_failure) for r in results if r.s12_failure is not None]
-    return th[list(idx)], tot[list(idx)], [(r, f[list(idx)]) for r, f in fails]
+def envelope_grid(m, f12, plane, fixed_mpa, lim, n=601):
+    """Tsai-Wu value on a grid of normalised coordinates [-lim, lim]^2."""
+    (i, j), k = PLANES[plane]
+    u = np.linspace(-lim, lim, n)
+    U, V = np.meshgrid(u, u)
+    nvec = [np.zeros_like(U), np.zeros_like(U), np.zeros_like(U)]
+    nvec[i], nvec[j] = U, V
+    s = denormalise(nvec, m)
+    s[k] = np.full_like(U, fixed_mpa)
+    return U, V, tsai_wu_coeffs(m, f12).value(s)
+
+
+def _limit(points, base=1.3):
+    """Symmetric axis limit: at least `base`, larger if a point lies further out."""
+    far = max([abs(c) for p in points for c in p] + [0.0])
+    lim = max(base, 1.12 * far)
+    return np.ceil(lim * 10) / 10
+
+
+def _strength_labels(ax, m, plane):
+    """Strength values as tick labels at +-1 on a secondary top / right axis."""
+    if plane == "12":
+        x_lbl = (f"$-X_c$ = {-m.Xc:g}", f"$X_t$ = {m.Xt:g}")
+        y_lbl = (f"$-Y_c$ = {-m.Yc:g}", f"$Y_t$ = {m.Yt:g}")
+    else:
+        x_lbl = (f"$-Y_c$ = {-m.Yc:g}", f"$Y_t$ = {m.Yt:g}")
+        y_lbl = (f"$-S$ = {-m.S:g}", f"$S$ = {m.S:g}")
+    ident = (lambda v: v, lambda v: v)
+    top = ax.secondary_xaxis("top", functions=ident)
+    top.set_xticks([-1, 1], labels=list(x_lbl))
+    right = ax.secondary_yaxis("right", functions=ident)
+    right.set_yticks([-1, 1], labels=list(y_lbl))
+    for sec in (top, right):
+        sec.tick_params(labelsize=8, colors=GREY, length=3)
+        sec.minorticks_off()
+    top.set_xlabel("strength (MPa)", fontsize=8, color=GREY)
+    right.set_ylabel("strength (MPa)", fontsize=8, color=GREY)
 
 
 def _draw_plane(ax, st: PlyState, results, f12, plane):
     m = st.material
-    F = tsai_wu_coeffs(m, f12)
+    (i, j), k = PLANES[plane]
     tw = next(r for r in results if r.name == "Tsai-Wu")
-    ref = tw.s12_failure if tw.s12_failure is not None else st.s12_total
+    ms = next(r for r in results if r.name == "Max stress")
+    ref = tw.s12_failure if tw.s12_failure is not None else st.s12
+    fixed = float(ref[k])
+
+    applied = normalise(st.s12, m)[[i, j]]
+    fails = [(r, normalise(r.s12_failure, m)[[i, j]]) for r in (tw, ms)
+             if r.s12_failure is not None]
+    lim = _limit([applied] + [p for _, p in fails])
+
+    # Tsai-Wu envelope (slice)
+    U, V, val = envelope_grid(m, f12, plane, fixed, lim)
+    ax.contourf(U, V, val, levels=[-1e12, 1.0], colors=[FILL])
+    ax.contour(U, V, val, levels=[1.0], colors=[INK], linewidths=2)
+    ax.plot([], [], color=INK, lw=2, label="Tsai-Wu")
+
+    # Max-stress envelope: the unit square, valid while the sliced component is inside its limit
+    sliced_ok = abs(float(normalise(ref, m)[k])) < 1.0
+    if sliced_ok:
+        ax.plot([-1, 1, 1, -1, -1], [-1, -1, 1, 1, -1], color=GREY, ls=LS_B, lw=1.5,
+                label="Max stress")
+    ax.axhline(0, color=LIGHT, lw=0.9, zorder=1)
+    ax.axvline(0, color=LIGHT, lw=0.9, zorder=1)
+
+    # load path from the origin through the applied load to the farthest failure point
+    far = max([applied] + [p for _, p in fails], key=lambda p: np.hypot(*p))
+    ax.plot([0, far[0]], [0, far[1]], color=GREY, lw=1, ls=":", zorder=3)
+    ax.plot(*applied, "o", color=INK, mfc="white", mew=2, ms=8, zorder=6, label="applied load")
+    for r, p in fails:
+        if r.name == "Tsai-Wu":
+            ax.plot(*p, "X", color=INK, mec="white", mew=0.8, ms=11, zorder=7,
+                    label=f"Tsai-Wu failure, SF = {r.SF:.3g}")
+        else:
+            ax.plot(*p, "D", color=GREY, mec="white", mew=0.8, ms=7, zorder=7,
+                    label=f"Max-stress failure, SF = {r.SF:.3g}")
+
+    _strength_labels(ax, m, plane)
+
     if plane == "12":
-        idx, fixed = (0, 1), ref[2]
-        xs = np.linspace(-1.3 * m.Xc, 1.3 * m.Xt, 500)
-        ys = np.linspace(-1.3 * m.Yc, 1.3 * m.Yt, 500)
-        xl, yl = r"$\sigma_1$ (MPa)", r"$\sigma_2$ (MPa)"
-        rect = (-m.Xc, m.Xt, -m.Yc, m.Yt)
-        rect_ok = abs(fixed) < m.S
-        title = r"Envelope in $\sigma_1$–$\sigma_2$" + f"  ($\\tau_{{12}}$ = {fixed:.3g} MPa)"
+        ax.set_title(r"Envelope $\sigma_1$ – $\sigma_2$", loc="left")
+        ax.set_title(f"slice $\\tau_{{12}}$ = {fixed:.3g} MPa  "
+                     f"($\\tau_{{12}}/S$ = {fixed / m.S:.2f})",
+                     loc="right", fontsize=8, color=GREY, fontweight="normal")
+        ax.set_xlabel(r"$\sigma_1 / X$   ($X = X_t$ or $X_c$)")
+        ax.set_ylabel(r"$\sigma_2 / Y$   ($Y = Y_t$ or $Y_c$)")
     else:
-        idx, fixed = (1, 2), ref[0]
-        xs = np.linspace(-1.3 * m.Yc, 1.3 * m.Yt, 500)
-        ys = np.linspace(-1.3 * m.S, 1.3 * m.S, 500)
-        xl, yl = r"$\sigma_2$ (MPa)", r"$\tau_{12}$ (MPa)"
-        rect = (-m.Yc, m.Yt, -m.S, m.S)
-        rect_ok = -m.Xc < fixed < m.Xt
-        title = r"Envelope in $\sigma_2$–$\tau_{12}$" + f"  ($\\sigma_1$ = {fixed:.4g} MPa)"
+        n1 = float(normalise(ref, m)[0])
+        ax.set_title(r"Envelope $\sigma_2$ – $\tau_{12}$", loc="left")
+        ax.set_title(f"slice $\\sigma_1$ = {fixed:.4g} MPa  ($\\sigma_1/X$ = {n1:.2f})",
+                     loc="right", fontsize=8, color=GREY, fontweight="normal")
+        ax.set_xlabel(r"$\sigma_2 / Y$   ($Y = Y_t$ or $Y_c$)")
+        ax.set_ylabel(r"$\tau_{12} / S$")
 
-    th_, tot_, fails_ = _path_points(st, results, idx)
-    allp = np.array([th_, tot_] + [f for _, f in fails_])
-    xs = np.linspace(min(xs[0], allp[:, 0].min() * 1.1), max(xs[-1], allp[:, 0].max() * 1.1), 500)
-    ys = np.linspace(min(ys[0], allp[:, 1].min() * 1.1), max(ys[-1], allp[:, 1].max() * 1.1), 500)
-    X, Y, val = _envelope_grid(F, xs, ys, fixed, plane)
-    ax.contourf(X, Y, val, levels=[-1e9, 1.0], colors=[C_TW], alpha=0.07)
-    ax.contour(X, Y, val, levels=[1.0], colors=[C_TW], linewidths=2)
-    ax.plot([], [], color=C_TW, lw=2, label="Tsai-Wu")
-    if rect_ok:
-        x0, x1, y0, y1 = rect
-        ax.plot([x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0], color=C_MS, lw=1.6,
-                ls=(0, (5, 2)), label="Max stress")
-    ax.axhline(0, color=AXIS, lw=0.8)
-    ax.axvline(0, color=AXIS, lw=0.8)
-
-    th, tot, fails = _path_points(st, results, idx)
-    far = max([tot] + [f for _, f in fails], key=lambda p: np.hypot(*(p - th) / [np.ptp(xs), np.ptp(ys)]))
-    ax.plot([th[0], far[0]], [th[1], far[1]], color=INK_2, lw=1, ls=":", zorder=3)
-    if st.constrained and st.dT:
-        ax.plot(*th, "s", color=INK_2, ms=6, zorder=5, label="thermal stress only")
-    ax.plot(*tot, "o", color=INK, mfc="white", mew=2, ms=8, zorder=6, label="applied (total)")
-    for r, f in fails:
-        c = C_TW if r.name == "Tsai-Wu" else C_MS
-        ax.plot(*f, "X", color=c, mec="white", mew=1, ms=10, zorder=7,
-                label=f"{r.name} failure, SF = {r.SF:.3g}")
-    ax.set_title(title)
-    ax.set_xlabel(xl)
-    ax.set_ylabel(yl)
-    # make sure every plotted point is inside the axes
-    pts = np.array([th, tot] + [f for _, f in fails])
-    x_lo, x_hi = min(xs[0], pts[:, 0].min()), max(xs[-1], pts[:, 0].max())
-    y_lo, y_hi = min(ys[0], pts[:, 1].min()), max(ys[-1], pts[:, 1].max())
-    pad_x, pad_y = 0.06 * (x_hi - x_lo), 0.06 * (y_hi - y_lo)
-    ax.set_xlim(x_lo - (pad_x if x_lo < xs[0] else 0), x_hi + (pad_x if x_hi > xs[-1] else 0))
-    ax.set_ylim(y_lo - (pad_y if y_lo < ys[0] else 0), y_hi + (pad_y if y_hi > ys[-1] else 0))
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, fontsize=8)
-    tidy_axes(ax)
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_aspect("equal")
+    step = 0.5 if lim <= 2 else 1.0
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(MultipleLocator(step))
+        axis.set_minor_locator(MultipleLocator(step / 5))
+    ax.grid(True, which="major", color=GRID_MAJOR, lw=0.6)
+    ax.grid(True, which="minor", color=GRID_MINOR, lw=0.4)
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=2, fontsize=8)
+    return lim
 
 
 def plot_sigma12(ax, st, results, f12=-0.5):
-    _draw_plane(ax, st, results, f12, "12")
+    return _draw_plane(ax, st, results, f12, "12")
 
 
 def plot_sigma2_tau(ax, st, results, f12=-0.5):
-    _draw_plane(ax, st, results, f12, "2t")
-
-
-def plot_sf_vs_angle(ax, st: PlyState, f12=-0.5):
-    thetas = np.linspace(0, 90, 181) if st.theta >= 0 else np.linspace(-90, 0, 181)
-    sf_ms, sf_tw = [], []
-    for th in thetas:
-        s12 = to_material(st.s_xy, th)
-        ms, tw = check_all(st.material, s12, thermal_stress(st.material, st.dT, st.constrained), f12)
-        sf_ms.append(ms.SF)
-        sf_tw.append(tw.SF)
-    sf_ms, sf_tw = np.array(sf_ms), np.array(sf_tw)
-    finite = np.concatenate([sf_ms[np.isfinite(sf_ms) & (sf_ms > 0)],
-                             sf_tw[np.isfinite(sf_tw) & (sf_tw > 0)]])
-    ax.plot(thetas, sf_tw, color=C_TW, label="Tsai-Wu")
-    ax.plot(thetas, sf_ms, color=C_MS, ls=(0, (5, 2)), label="Max stress")
-    ax.axhline(1.0, color=BAD, lw=1)
-    ax.text(thetas[-1], 1.0, "SF = 1 ", color=INK, fontsize=8, ha="right", va="bottom")
-    ms, tw = check_all(st.material, st.s12_mech, st.s12_th, f12)
-    ax.plot(st.theta, tw.SF, "o", color=INK, mfc="white", mew=2, ms=8, zorder=6)
-    ax.annotate(f"θ = {st.theta:g}°\nSF = {tw.SF:.3g}", (st.theta, tw.SF), xytext=(8, 8),
-                textcoords="offset points", fontsize=8)
-    ax.set_yscale("log")
-    if finite.size:
-        ax.set_ylim(max(min(finite.min(), 1.0) / 2, 1e-3), max(finite.max(), 1.0) * 2)
-    ax.set_xlim(thetas[0], thetas[-1])
-    ax.set_xticks(np.arange(thetas[0], thetas[-1] + 1, 15))
-    ax.set_title("Safety factor vs ply angle (same loads)")
-    ax.set_xlabel(r"ply angle $\theta$ (°)")
-    ax.set_ylabel("safety factor on mechanical load (log)")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, fontsize=8)
+    return _draw_plane(ax, st, results, f12, "2t")
 
 
 def make_ply_figures(st: PlyState, results, f12=-0.5, save=False, prefix="ply", fmt="png"):
     import matplotlib.pyplot as plt
 
     apply_style()
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6.4), layout="constrained")
+    fig, axes = plt.subplots(1, 2, figsize=(13, 7), layout="constrained")
     plot_sigma12(axes[0], st, results, f12)
     plot_sigma2_tau(axes[1], st, results, f12)
-    plot_sf_vs_angle(axes[2], st, f12)
-    fig.suptitle(f"{st.material.name}, t = {st.t:g} mm, θ = {st.theta:g}°"
-                 + (f", ΔT = {st.dT:g} K ({'constrained' if st.constrained else 'free'})"
-                    if st.dT else ""), x=0.01, ha="left", fontsize=10, color=INK_2)
+    fig.suptitle(f"{st.material.name}, t = {st.t:g} mm, θ = {st.theta:g}°", x=0.01,
+                 ha="left", fontsize=10, color=GREY)
     saved = []
     if save:
         saved.append(save_figure(fig, f"{prefix}_all", fmt))
         for name, fn in (("sigma1_sigma2", lambda ax: plot_sigma12(ax, st, results, f12)),
-                         ("sigma2_tau12", lambda ax: plot_sigma2_tau(ax, st, results, f12)),
-                         ("sf_vs_angle", lambda ax: plot_sf_vs_angle(ax, st, f12))):
-            f, ax = plt.subplots(figsize=(7, 6.4), layout="constrained")
+                         ("sigma2_tau12", lambda ax: plot_sigma2_tau(ax, st, results, f12))):
+            f, ax = plt.subplots(figsize=(6.8, 7), layout="constrained")
             fn(ax)
             saved.append(save_figure(f, f"{prefix}_{name}", fmt))
             plt.close(f)

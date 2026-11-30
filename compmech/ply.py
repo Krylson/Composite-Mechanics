@@ -5,8 +5,8 @@ E1, E2, G12, nu12. Applied in-plane loads sigma_x, sigma_y, tau_xy (or running
 loads N/t) are rotated into the material axes 1-2 by the ply angle theta
 (angle from x to the fibre direction, counter-clockwise positive).
 
-Units: stresses MPa, moduli GPa (matrices are returned in GPa; internally
-MPa), strains dimensionless, angles in degrees, thickness in mm, N in N/mm.
+Units: stresses MPa, moduli GPa (matrices are returned in GPa), strains
+dimensionless, angles in degrees, thickness in mm, N in N/mm.
 
 Engineering shear strain gamma is used throughout; the Reuter matrix R
 converts between tensor and engineering shear strain.
@@ -73,37 +73,16 @@ class PlyState:
     material: PlyMaterial
     theta: float
     t: float                    # mm
-    dT: float                   # K
-    constrained: bool
-    s_xy: np.ndarray            # applied mechanical stress, x-y (MPa)
-    s12_mech: np.ndarray        # mechanical stress, material axes (MPa)
-    s12_th: np.ndarray          # thermal stress, material axes (MPa)
-    e12_mech: np.ndarray        # mechanical strain, material axes (-)
-    e12_free_th: np.ndarray     # free thermal strain a*dT, material axes (-)
-
-    @property
-    def s12_total(self) -> np.ndarray:
-        return self.s12_mech + self.s12_th
+    s_xy: np.ndarray            # applied stress, x-y (MPa)
+    s12: np.ndarray             # stress in material axes (MPa)
+    e12: np.ndarray             # strain in material axes (-)
 
 
-def thermal_stress(m: PlyMaterial, dT: float, constrained: bool) -> np.ndarray:
-    """Material-axis thermal stress. A free ply expands freely -> zero stress.
-    A ply fully restrained in its plane (e.g. bonded to a rigid frame) gets
-    sigma = -Q alpha dT; that is frame-independent, so it is computed in 1-2."""
-    if not constrained or dT == 0:
-        return np.zeros(3)
-    alpha = np.array([m.a1, m.a2, 0.0])
-    return -(stiffness(m) * GPA) @ alpha * dT + 0.0  # +0.0 avoids printing -0
-
-
-def analyse_ply(m: PlyMaterial, s_xy, theta: float = 0.0, t: float = 0.5,
-                dT: float = 0.0, constrained: bool = False) -> PlyState:
+def analyse_ply(m: PlyMaterial, s_xy, theta: float = 0.0, t: float = 0.5) -> PlyState:
     m.validate()
     if t <= 0:
         raise ValueError("thickness t must be > 0")
     s_xy = np.asarray(s_xy, dtype=float)
-    s12 = to_material(s_xy, theta)
+    s12 = to_material(s_xy, theta) + 0.0   # +0.0 avoids printing -0
     e12 = (compliance(m) / GPA) @ s12
-    return PlyState(m, theta, t, dT, constrained, s_xy, s12,
-                    thermal_stress(m, dT, constrained), e12,
-                    np.array([m.a1, m.a2, 0.0]) * dT)
+    return PlyState(m, theta, t, s_xy, s12, e12)

@@ -1,14 +1,12 @@
 """Failure criteria for a UD ply in plane stress: Maximum stress and Tsai-Wu.
 
-Stresses are in the material axes {s1, s2, t12} (MPa). The thermal stress is
-treated as a fixed (dead) part of the state; the safety factor SF scales only
-the MECHANICAL load:  sigma = sigma_th + SF * sigma_mech  reaches failure.
-SF < 1 means the ply fails under the applied load; SF = 0 means the thermal
-stress alone already fails it.
+Stresses are in the material axes {s1, s2, t12} (MPa).
 
-Failure index FI: the criterion value at the actual total stress
+Failure index FI: the criterion value at the applied stress
 (Max stress: largest stress/strength ratio; Tsai-Wu: the polynomial value).
 FI >= 1 -> failed.
+Safety factor SF: the factor by which the whole applied stress can be scaled
+until the criterion is reached (SF < 1 -> fails under the applied load).
 """
 from __future__ import annotations
 
@@ -20,22 +18,37 @@ import numpy as np
 
 from .materials import PlyMaterial
 
-MODES = ("fibre tension", "fibre compression", "matrix tension",
-         "matrix compression", "in-plane shear")
-
 
 @dataclass
 class CriterionResult:
     name: str
-    FI: float                 # failure index at the applied total stress
-    SF: float                 # safety factor on the mechanical load
+    FI: float                 # failure index at the applied stress
+    SF: float                 # safety factor on the applied stress
     mode: str                 # governing failure mode
     ratios: Optional[dict] = None   # per-component ratios (max stress)
-    s12_failure: Optional[np.ndarray] = None  # stress at failure (MPa)
+    s12_failure: Optional[np.ndarray] = None  # stress at failure = SF * applied (MPa)
 
     @property
     def failed(self) -> bool:
         return self.FI >= 1.0 - 1e-12
+
+
+# ---- normalised stresses ---------------------------------------------------- #
+def normalise(s12, m: PlyMaterial) -> np.ndarray:
+    """(s1/X, s2/Y, t12/S) with X = Xt or Xc and Y = Yt or Yc by sign; sign kept.
+    The Max-stress envelope becomes the cube [-1, 1]^3. Works on arrays."""
+    s1, s2, t = (np.asarray(v, dtype=float) for v in s12)
+    return np.array([np.where(s1 >= 0, s1 / m.Xt, s1 / m.Xc),
+                     np.where(s2 >= 0, s2 / m.Yt, s2 / m.Yc),
+                     t / m.S])
+
+
+def denormalise(n12, m: PlyMaterial) -> np.ndarray:
+    """Inverse of `normalise`."""
+    n1, n2, nt = (np.asarray(v, dtype=float) for v in n12)
+    return np.array([np.where(n1 >= 0, n1 * m.Xt, n1 * m.Xc),
+                     np.where(n2 >= 0, n2 * m.Yt, n2 * m.Yc),
+                     nt * m.S])
 
 
 # ---- Maximum stress ------------------------------------------------------- #
@@ -48,35 +61,14 @@ def _component_ratios(m: PlyMaterial, s) -> dict:
     }
 
 
-def max_stress(m: PlyMaterial, s12_mech, s12_th=(0.0, 0.0, 0.0)) -> CriterionResult:
-    sm = np.asarray(s12_mech, float)
-    st = np.asarray(s12_th, float)
-    ratios = _component_ratios(m, st + sm)
+def max_stress(m: PlyMaterial, s12) -> CriterionResult:
+    s = np.asarray(s12, float)
+    ratios = _component_ratios(m, s)
     FI = max(ratios.values())
-
-    # SF: smallest load factor at which any component reaches its limit
-    limits = [((m.Xt, -m.Xc), ("fibre tension", "fibre compression")),
-              ((m.Yt, -m.Yc), ("matrix tension", "matrix compression"))]
-    th_ratios = _component_ratios(m, st)
-    if max(th_ratios.values()) >= 1.0:
-        mode = max(th_ratios, key=th_ratios.get)
-        return CriterionResult("Max stress", FI, 0.0, mode + " (thermal alone)", ratios, st)
-    best, mode = math.inf, max(ratios, key=ratios.get)
-    for i, ((lt, lc), (nt, nc)) in enumerate(limits):
-        if sm[i] > 0:
-            lam, name = (lt - st[i]) / sm[i], nt
-        elif sm[i] < 0:
-            lam, name = (lc - st[i]) / sm[i], nc
-        else:
-            continue
-        if lam < best:
-            best, mode = lam, name
-    if sm[2] != 0:
-        lam = (math.copysign(m.S, sm[2]) - st[2]) / sm[2]
-        if lam < best:
-            best, mode = lam, "in-plane shear"
-    s_fail = st + best * sm if math.isfinite(best) else None
-    return CriterionResult("Max stress", FI, best, mode, ratios, s_fail)
+    mode = max(ratios, key=ratios.get)
+    SF = math.inf if FI == 0 else 1.0 / FI
+    s_fail = SF * s if math.isfinite(SF) else None
+    return CriterionResult("Max stress", FI, SF, mode, ratios, s_fail)
 
 
 # ---- Tsai-Wu ---------------------------------------------------------------- #
@@ -92,13 +84,12 @@ class TsaiWuCoeffs:
     def linear(self, s):
         return self.F1 * s[0] + self.F2 * s[1]
 
-    def bilinear(self, a, b):
-        """Symmetric quadratic form B(a, b); B(s, s) is the quadratic part."""
-        return (self.F11 * a[0] * b[0] + self.F22 * a[1] * b[1] + self.F66 * a[2] * b[2]
-                + self.F12 * (a[0] * b[1] + a[1] * b[0]))
+    def quadratic(self, s):
+        return (self.F11 * s[0] ** 2 + self.F22 * s[1] ** 2 + self.F66 * s[2] ** 2
+                + 2 * self.F12 * s[0] * s[1])
 
     def value(self, s):
-        return self.linear(s) + self.bilinear(s, s)
+        return self.linear(s) + self.quadratic(s)
 
 
 def tsai_wu_coeffs(m: PlyMaterial, f12_star: float = -0.5) -> TsaiWuCoeffs:
@@ -110,34 +101,23 @@ def tsai_wu_coeffs(m: PlyMaterial, f12_star: float = -0.5) -> TsaiWuCoeffs:
                         1 / m.S ** 2, f12_star * math.sqrt(F11 * F22))
 
 
-def tsai_wu(m: PlyMaterial, s12_mech, s12_th=(0.0, 0.0, 0.0),
-            f12_star: float = -0.5) -> CriterionResult:
+def tsai_wu(m: PlyMaterial, s12, f12_star: float = -0.5) -> CriterionResult:
     F = tsai_wu_coeffs(m, f12_star)
-    sm = np.asarray(s12_mech, float)
-    st = np.asarray(s12_th, float)
-    FI = F.value(st + sm)
-
-    # F(st + L sm) = 1  ->  a L^2 + b L + c = 0
-    a = F.bilinear(sm, sm)
-    b = F.linear(sm) + 2 * F.bilinear(st, sm)
-    c = F.value(st) - 1.0
-    if c >= 0:
-        SF = 0.0
-    elif a == 0 and b == 0:
+    s = np.asarray(s12, float)
+    FI = F.value(s)
+    # F(SF * s) = 1  ->  a SF^2 + b SF - 1 = 0
+    a, b = F.quadratic(s), F.linear(s)
+    if a == 0 and b <= 0:
         SF = math.inf
     elif a == 0:
-        SF = -c / b if b > 0 else math.inf
+        SF = 1.0 / b
     else:
-        SF = (-b + math.sqrt(b * b - 4 * a * c)) / (2 * a)   # c < 0 -> real, positive
-    s_fail = st + SF * sm if math.isfinite(SF) else None
+        SF = (-b + math.sqrt(b * b + 4 * a)) / (2 * a)
+    s_fail = SF * s if math.isfinite(SF) else None
     # name the mode by the largest stress/strength ratio at the failure point
-    probe = s_fail if s_fail is not None else st + sm
-    r = _component_ratios(m, probe)
-    mode = max(r, key=r.get)
-    if SF == 0.0:
-        mode += " (thermal alone)"
-    return CriterionResult("Tsai-Wu", FI, SF, mode, None, s_fail)
+    r = _component_ratios(m, s_fail if s_fail is not None else s)
+    return CriterionResult("Tsai-Wu", FI, SF, max(r, key=r.get), None, s_fail)
 
 
-def check_all(m: PlyMaterial, s12_mech, s12_th=(0.0, 0.0, 0.0), f12_star: float = -0.5):
-    return [max_stress(m, s12_mech, s12_th), tsai_wu(m, s12_mech, s12_th, f12_star)]
+def check_all(m: PlyMaterial, s12, f12_star: float = -0.5):
+    return [max_stress(m, s12), tsai_wu(m, s12, f12_star)]

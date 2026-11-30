@@ -8,8 +8,7 @@ import pytest
 from compmech.materials import LIBRARY, PlyMaterial, get_material, load_json
 from compmech.micromech import Fibre, Matrix, halpin_tsai, ply_from_constituents
 from compmech.ply import (Qbar, T_matrix, analyse_ply, compliance, stiffness,
-                          stresses_from_running_loads, thermal_stress, to_global,
-                          to_material)
+                          stresses_from_running_loads, to_global, to_material)
 from plycheck import main as plycheck_main
 
 T300 = get_material("T300/5208")
@@ -56,24 +55,6 @@ def test_running_loads_thin_plate():
         stresses_from_running_loads(1, 0, 0, 0)
 
 
-# ---- thermal ------------------------------------------------------------------ #
-def test_free_ply_has_no_thermal_stress():
-    assert np.allclose(thermal_stress(T300, -150, constrained=False), 0)
-
-
-def test_constrained_ply_thermal_stress():
-    s = thermal_stress(T300, -150, constrained=True)
-    Q = stiffness(T300) * 1000
-    expected = -Q @ np.array([T300.a1, T300.a2, 0]) * -150
-    assert np.allclose(s, expected)
-    assert s[1] == pytest.approx(34.9, abs=0.1)   # transverse tension on cool-down
-
-
-def test_free_thermal_strain_reported():
-    st = analyse_ply(T300, [0, 0, 0], dT=-100)
-    assert st.e12_free_th[:2] == pytest.approx([T300.a1 * -100, T300.a2 * -100])
-
-
 # ---- materials ---------------------------------------------------------------- #
 def test_library_and_lookup_case_insensitive():
     assert get_material("t300/5208") is LIBRARY["T300/5208"]
@@ -91,33 +72,33 @@ def test_invalid_material_rejected():
 def test_load_json(tmp_path):
     p = tmp_path / "m.json"
     p.write_text(json.dumps(dict(name="X", E1=100, E2=8, G12=4, nu12=0.3, Xt=1000, Xc=800,
-                                 Yt=30, Yc=150, S=60, a1=0.5, a2=30)))
+                                 Yt=30, Yc=150, S=60)))
     m = load_json(str(p))
-    assert m.a2 == pytest.approx(30e-6)
+    assert m.Yc == 150 and m.name == "X"
+    p.write_text(json.dumps(dict(name="X", E1=100, E2=8, G12=4, nu12=0.3, Xt=1000, Xc=800,
+                                 Yt=30, Yc=150, S=60, a1=0.5)))
+    with pytest.raises(ValueError):
+        load_json(str(p))   # thermal keys no longer accepted
 
 
 # ---- micromechanics --------------------------------------------------------- #
-F = Fibre(E1=230, nu12=0.2, a1=-0.5e-6, R=3500, E2=15, G12=15, a2=10e-6)
-M = Matrix(E=3.5, nu=0.35, a=55e-6, R=70)
+F = Fibre(E1=230, nu12=0.2, R=3500, E2=15, G12=15)
+M = Matrix(E=3.5, nu=0.35, R=70)
 STR = dict(Xc=1200, Yt=40, Yc=200, S=70)
 
 
 def test_micromech_limits():
-    pf = ply_from_constituents(Fibre(230, 0.2, -0.5e-6, 3500), M, 1.0, **STR)
+    pf = ply_from_constituents(Fibre(230, 0.2, 3500), M, 1.0, **STR)
     assert pf.E1 == pytest.approx(230) and pf.E2 == pytest.approx(230)
-    assert pf.a1 == pytest.approx(-0.5e-6) and pf.a2 == pytest.approx(-0.5e-6)
     pm = ply_from_constituents(F, M, 0.0, **STR)
     assert pm.E1 == pytest.approx(3.5) and pm.E2 == pytest.approx(3.5)
     assert pm.G12 == pytest.approx(M.G)
-    assert pm.a1 == pytest.approx(55e-6) and pm.a2 == pytest.approx(55e-6)
 
 
 def test_micromech_typical_cf_epoxy():
     p = ply_from_constituents(F, M, 0.6, **STR)
     assert p.E1 == pytest.approx(0.6 * 230 + 0.4 * 3.5)
     assert 7 < p.E2 < 11        # Halpin-Tsai, typical carbon/epoxy
-    assert -0.5e-6 < p.a1 < 0.5e-6
-    assert 25e-6 < p.a2 < 40e-6
     # Xt from the two-phase model: fibre breaks first, R_mc = E1 * eps_f*
     assert p.Xt == pytest.approx(p.E1 * 1000 * 3500 / 230000, rel=1e-9)
 
@@ -131,12 +112,13 @@ def test_halpin_tsai_bounds():
 def test_plycheck_cli(tmp_path, capsys):
     prefix = str(tmp_path / "p")
     assert plycheck_main(["--material", "T300/5208", "--t", "0.5", "--Nx", "300", "--Ny", "5",
-                          "--Nxy", "10", "--dT", "-150", "--constrained", "--theta", "10",
+                          "--Nxy", "10", "--theta", "10",
                           "--save", "--no-show", "--prefix", prefix]) == 0
     out = capsys.readouterr().out
     assert "Tsai-Wu" in out and "Max stress" in out and "(from N/t)" in out
-    for n in ("all", "sigma1_sigma2", "sigma2_tau12", "sf_vs_angle"):
+    for n in ("all", "sigma1_sigma2", "sigma2_tau12"):
         assert (tmp_path / f"p_{n}.png").stat().st_size > 0
+    assert not (tmp_path / "p_sf_vs_angle.png").exists()
 
 
 def test_plycheck_rejects_mixed_loads():
@@ -146,8 +128,13 @@ def test_plycheck_rejects_mixed_loads():
 
 def test_plycheck_micromech_cli(capsys):
     assert plycheck_main(["--micromech", "--Vf", "0.6", "--Ef1", "230", "--Ef2", "15",
-                          "--Gf12", "15", "--nuf", "0.2", "--af1", "-0.5", "--af2", "10",
-                          "--Rf", "3500", "--Em", "3.5", "--num", "0.35", "--am", "55",
+                          "--Gf12", "15", "--nuf", "0.2",
+                          "--Rf", "3500", "--Em", "3.5", "--num", "0.35",
                           "--Rm", "70", "--Xc", "1200", "--Yt", "40", "--Yc", "200",
                           "--S", "70", "--sx", "500", "--no-show"]) == 0
     assert "micromechanics" in capsys.readouterr().out
+
+
+def test_plycheck_rejects_thermal_flags():
+    with pytest.raises(SystemExit):
+        plycheck_main(["--material", "T300/5208", "--sx", "100", "--dT", "-100", "--no-show"])

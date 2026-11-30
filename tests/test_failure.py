@@ -3,9 +3,9 @@ import math
 import numpy as np
 import pytest
 
-from compmech.failure import check_all, max_stress, tsai_wu, tsai_wu_coeffs
+from compmech.failure import (check_all, denormalise, max_stress, normalise, tsai_wu,
+                              tsai_wu_coeffs)
 from compmech.materials import get_material
-from compmech.ply import thermal_stress
 
 M = get_material("T300/5208")   # Xt = Xc = 1500, Yt 40, Yc 246, S 68
 
@@ -37,6 +37,7 @@ def test_safety_factor_scales_load_to_failure():
     ms = max_stress(M, s)
     assert ms.SF == pytest.approx(40 / 20)      # matrix tension governs: Yt / s2
     assert ms.mode == "matrix tension"
+    assert ms.s12_failure == pytest.approx(2 * s)
 
 
 def test_zero_load_infinite_SF():
@@ -50,26 +51,27 @@ def test_tsai_wu_is_more_conservative_under_combined_load():
     assert tw.SF < ms.SF
 
 
-def test_thermal_stress_reduces_safety_factor():
-    s = [0, 10, 0]
-    th = thermal_stress(M, -150, constrained=True)     # ~ +35 MPa transverse
-    free = max_stress(M, s)
-    cons = max_stress(M, s, th)
-    assert free.SF == pytest.approx(4.0)
-    assert cons.SF == pytest.approx((40 - th[1]) / 10)
-    tw = tsai_wu(M, s, th)
-    F = tsai_wu_coeffs(M)
-    assert F.value(th + tw.SF * np.array(s)) == pytest.approx(1.0)
-    assert tw.SF < tsai_wu(M, s).SF
-
-
-def test_thermal_alone_failure_gives_SF_zero():
-    th = np.array([0.0, 45.0, 0.0])        # above Yt = 40
-    assert max_stress(M, [10, 0, 0], th).SF == 0.0
-    assert tsai_wu(M, [10, 0, 0], th).SF == 0.0
-    assert "thermal alone" in tsai_wu(M, [10, 0, 0], th).mode
-
-
 def test_f12_range_checked():
     with pytest.raises(ValueError):
         tsai_wu_coeffs(M, 1.0)
+
+
+# ---- normalised stresses ---------------------------------------------------- #
+@pytest.mark.parametrize("s, n", [
+    ([1500, 0, 0], [1, 0, 0]), ([-1500, 0, 0], [-1, 0, 0]),
+    ([0, 40, 0], [0, 1, 0]), ([0, -246, 0], [0, -1, 0]),
+    ([0, 0, 68], [0, 0, 1]), ([0, 0, -68], [0, 0, -1]),
+])
+def test_normalise_maps_strengths_to_unit(s, n):
+    assert normalise(s, M) == pytest.approx(n)
+
+
+def test_normalise_round_trip_and_arrays():
+    s = np.array([[-700.0, 900.0], [30.0, -100.0], [-20.0, 50.0]])
+    assert np.allclose(denormalise(normalise(s, M), M), s)
+
+
+@pytest.mark.parametrize("n", [(1, 0), (-1, 0), (0, 1), (0, -1)])
+def test_tsai_wu_passes_through_unit_points_in_normalised_plane(n):
+    s = denormalise([n[0], n[1], 0.0], M)
+    assert tsai_wu_coeffs(M).value(s) == pytest.approx(1.0)

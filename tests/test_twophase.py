@@ -114,3 +114,22 @@ def test_cli_saves_pngs(tmp_path, capsys, args):
     for name in ("all", "constituents", "stress_strain", "strength_vs_VA"):
         assert (tmp_path / f"out_{name}.png").stat().st_size > 0
     assert "eps_A*" in capsys.readouterr().out
+
+
+# ---- moved from the former thermal test module (non-thermal parts) -------- #
+def test_simultaneous_verdict_line():
+    s = summary(analyse(400, 40, 100, 10), 0.3)
+    assert "adding A always improves" in s
+
+
+def test_cli_svg_output(tmp_path):
+    prefix = str(tmp_path / "v")
+    assert main(["--RA", "400", "--EA", "40", "--RB", "300", "--EB", "10", "--save",
+                 "--no-show", "--prefix", prefix, "--format", "svg"]) == 0
+    assert (tmp_path / "v_all.svg").stat().st_size > 0
+
+
+def test_cli_rejects_thermal_flags():
+    with pytest.raises(SystemExit):
+        main(["--RA", "400", "--EA", "40", "--RB", "300", "--EB", "10", "--dT", "-100",
+              "--no-show"])

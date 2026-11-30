@@ -1,8 +1,7 @@
-"""Shared plot style: one palette, fonts, grid and helpers for every figure.
+"""Shared plot style: black and grey only, fonts, grid and helpers.
 
-Palette: the validated reference categorical palette (slots 1-3 pass the
-all-pairs colour-blindness checks). Text always uses the text inks, never the
-series colour; series colours mark lines and points only.
+Series are told apart by line style, marker shape and direct labels - never
+by colour - so every figure also prints cleanly in black and white.
 """
 from __future__ import annotations
 
@@ -10,18 +9,24 @@ import os
 from typing import Iterable, List, Sequence, Tuple
 
 import matplotlib as mpl
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 
-# ---- palette -------------------------------------------------------------- #
-COLOR_A = "#257de0"          # slot 1, blue   - phase A / Tsai-Wu
-COLOR_B = "#f47230"          # slot 2, orange - phase B
-COLOR_AUX = "#00b894"        # slot 3, aqua   - max-stress criterion
-INK = "#191919"              # primary text, composite curve / envelope
-INK_2 = "#666666"            # secondary text, auxiliary lines
-GRID = "#e7e7e7"             # hairline grid
-AXIS = "#c2c2c2"             # spines
-BAD = "#dc3c3d"              # status: critical ("spoils", failure)
-GOOD = "#0aac23"             # status: good ("improves", safe)
+# ---- palette: black and grey only ------------------------------------------ #
+INK = "#191919"              # main curves, text
+GREY = "#6e6e6e"             # secondary lines, secondary text
+LIGHT = "#bdbdbd"            # reference lines
+FILL = "#ececec"             # shaded areas
+GRID_MAJOR = "#cfcfcf"
+GRID_MINOR = "#eeeeee"
+AXIS = "#9e9e9e"             # spines
+
+# line styles used to tell series apart
+LS_A = "-"                   # phase A / Tsai-Wu
+LS_B = (0, (6, 3))           # phase B / Max stress (dashed)
+LS_K1 = (0, (5, 3))          # sigma_k1
+LS_K2 = (0, (1.5, 2))        # sigma_k2 (dotted)
+LS_REF = (0, (8, 3, 1.5, 3))  # matrix strength reference (dash-dot)
+MK_A, MK_B = "o", "s"
 
 FORMATS = ("png", "svg", "pdf")
 
@@ -45,13 +50,15 @@ def apply_style() -> None:
         "axes.spines.right": False,
         "axes.grid": True,
         "axes.axisbelow": True,
-        "grid.color": GRID,
+        "grid.color": GRID_MAJOR,
         "grid.linewidth": 0.6,
         "grid.linestyle": "-",
         "xtick.labelsize": 9,
         "ytick.labelsize": 9,
-        "xtick.color": INK_2,
-        "ytick.color": INK_2,
+        "xtick.color": GREY,
+        "ytick.color": GREY,
+        "xtick.minor.size": 1.5,
+        "ytick.minor.size": 1.5,
         "xtick.major.size": 3,
         "ytick.major.size": 3,
         "lines.linewidth": 2.0,
@@ -66,11 +73,18 @@ def apply_style() -> None:
     })
 
 
-def tidy_axes(ax, n_ticks: int = 6) -> None:
-    """Even, readable tick spacing on both axes."""
+def tidy_axes(ax, n_ticks: int = 7, minor: int = 0) -> None:
+    """Round-number major ticks plus a faint minor grid on both axes.
+
+    minor = number of minor subdivisions per major step (0 = automatic)."""
     nice = [1, 2, 2.5, 5, 10]
     ax.xaxis.set_major_locator(MaxNLocator(n_ticks, steps=nice))
     ax.yaxis.set_major_locator(MaxNLocator(n_ticks, steps=nice))
+    ax.xaxis.set_minor_locator(AutoMinorLocator(minor or None))
+    ax.yaxis.set_minor_locator(AutoMinorLocator(minor or None))
+    ax.grid(True, which="major", color=GRID_MAJOR, lw=0.6)
+    ax.grid(True, which="minor", color=GRID_MINOR, lw=0.4)
+    ax.set_axisbelow(True)
 
 
 def stagger(values: Sequence[float], min_gap: float) -> List[int]:

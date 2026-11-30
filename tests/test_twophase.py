@@ -5,7 +5,8 @@ matplotlib.use("Agg")
 import numpy as np
 import pytest
 
-from vcrit import analyse, at_fraction, main, summary
+from compmech.twophase import analyse, at_fraction, summary
+from vcrit import main
 
 
 # ---- reference case from the course ------------------------------------- #
